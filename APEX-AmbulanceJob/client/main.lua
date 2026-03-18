@@ -95,10 +95,147 @@ end)
 local talk = false
 local bodywarp = false
 local ClearBody = false
-local AmbulanceBlipTargets = {}
-local clearAmbulancePlayerBlips = function() end
-local refreshAmbulanceBlipTargets = function(_) end
 local setDeathRemainState = function(_) end
+
+local function showNotify(text, notifyType, notifyTime)
+    local ok = pcall(function()
+        exports['APEX-AllNotify']:AddNotify({
+            type = notifyType or 'info',
+            text = text,
+            time = notifyTime or 3000
+        })
+    end)
+
+    if not ok then
+        ESX.ShowNotification(text)
+    end
+end
+
+local DeathInputRuntime = {
+    clearBodyBusy = false,
+    requestTalkBusy = false,
+    requestTalkLastCheck = 0,
+    distressEnabled = false,
+    distressNextAllowed = 0,
+    gangEnabled = false,
+    gangNextAllowed = 0,
+    respawnCallback = nil,
+    respawnPromptVisible = false,
+}
+
+local handleClearBodyInput
+local handleRequestTalkInput
+local handleDistressInput
+local handleGangDistressInput
+
+local function resetDeathInputRuntime()
+    DeathInputRuntime.clearBodyBusy = false
+    DeathInputRuntime.requestTalkBusy = false
+    DeathInputRuntime.requestTalkLastCheck = 0
+    DeathInputRuntime.distressEnabled = false
+    DeathInputRuntime.distressNextAllowed = 0
+    DeathInputRuntime.gangEnabled = false
+    DeathInputRuntime.gangNextAllowed = 0
+    DeathInputRuntime.respawnCallback = nil
+    DeathInputRuntime.respawnPromptVisible = false
+end
+
+local function bindDeathRespawnCallback(callback)
+    DeathInputRuntime.respawnCallback = callback
+    if not DeathInputRuntime.respawnPromptVisible then
+        DeathInputRuntime.respawnPromptVisible = true
+        SendNUIMessage({
+            action = select(1, getDeathKey('respawn', 'G'))
+        })
+    end
+end
+
+local function clearDeathRespawnCallback(hidePrompt)
+    DeathInputRuntime.respawnCallback = nil
+    if hidePrompt and DeathInputRuntime.respawnPromptVisible then
+        SendNUIMessage({
+            action = select(1, getDeathKey('respawn', 'G')),
+            hide = true
+        })
+    end
+    DeathInputRuntime.respawnPromptVisible = false
+end
+
+local function setDeathActionUi(actionName, enabled)
+    if actionName == 'distress' then
+        sendSignalUi(enabled)
+        return
+    end
+
+    if actionName == 'gang' then
+        gangRequest(enabled)
+        return
+    end
+
+    if actionName == 'clearBody' then
+        clearBodyUi(enabled)
+        return
+    end
+
+    if actionName == 'requestTalk' then
+        requestTalk(enabled)
+    end
+end
+
+local function triggerDeathActionCooldown(actionName, durationMs)
+    local timeoutMs = tonumber(durationMs) or 0
+    local expiresAt = GetGameTimer() + timeoutMs
+
+    if actionName == 'distress' then
+        DeathInputRuntime.distressEnabled = true
+        DeathInputRuntime.distressNextAllowed = expiresAt
+    elseif actionName == 'gang' then
+        DeathInputRuntime.gangEnabled = true
+        DeathInputRuntime.gangNextAllowed = expiresAt
+    elseif actionName == 'clearBody' then
+        DeathInputRuntime.clearBodyBusy = true
+    elseif actionName == 'requestTalk' then
+        DeathInputRuntime.requestTalkBusy = true
+    end
+
+    setDeathActionUi(actionName, true)
+
+    SetTimeout(timeoutMs, function()
+        if actionName == 'clearBody' then
+            DeathInputRuntime.clearBodyBusy = false
+            if IsDead then
+                ClearBody = true
+                setDeathActionUi(actionName, false)
+            end
+            return
+        end
+
+        if actionName == 'requestTalk' then
+            DeathInputRuntime.requestTalkBusy = false
+            if IsDead and not talk then
+                setDeathActionUi(actionName, false)
+            end
+            return
+        end
+
+        if actionName == 'distress' then
+            if DeathInputRuntime.distressNextAllowed <= expiresAt then
+                DeathInputRuntime.distressEnabled = false
+                if IsDead then
+                    setDeathActionUi(actionName, false)
+                end
+            end
+            return
+        end
+
+        if actionName == 'gang' and DeathInputRuntime.gangNextAllowed <= expiresAt then
+            DeathInputRuntime.gangEnabled = false
+            if IsDead then
+                setDeathActionUi(actionName, false)
+            end
+        end
+    end)
+end
 
 Citizen.CreateThread(function()
 	while ESX == nil do
@@ -113,7 +250,6 @@ Citizen.CreateThread(function()
 	PlayerLoaded = true
 	Citizen.Wait(2000)
 	closeUi()
-    refreshAmbulanceBlipTargets(true)
 end)
 
 RegisterNetEvent('esx:playerLoaded')
@@ -122,7 +258,6 @@ AddEventHandler('esx:playerLoaded', function(xPlayer)
 	ESX.PlayerData = xPlayer
 	PlayerLoaded = true
 	closeUi()
-    refreshAmbulanceBlipTargets(true)
 end)
 
 RegisterNetEvent('esx:setJob')
@@ -130,13 +265,6 @@ AddEventHandler('esx:setJob', function(job)
 	if ESX.PlayerData then
 		ESX.PlayerData.job = job
 	end
-
-    if not job or job.name ~= 'ambulance' then
-        AmbulanceBlipTargets = {}
-        clearAmbulancePlayerBlips()
-    else
-        refreshAmbulanceBlipTargets(true)
-    end
 end)
 
 AddEventHandler('esx:onPlayerSpawn', function()
@@ -150,6 +278,8 @@ AddEventHandler('esx:onPlayerSpawn', function()
 	IsDead = false
 	bodywarp = false
 	ClearBody = false
+    resetDeathInputRuntime()
+    clearDeathRespawnCallback(true)
 	setDeathRemainState(nil)
 	closeUi()
 	if FirstSpawn then
@@ -164,7 +294,7 @@ AddEventHandler('esx:onPlayerSpawn', function()
                 end)
 				SetEntityHealth(PlayerPedId(), 0)
                 Wait(100)
-				ESX.ShowNotification(_U('combatlog_message'))
+				showNotify(_U('combatlog_message'))
 			else
                 IsDead = false
             end
@@ -232,6 +362,8 @@ local function handleZoneDeath(zoneType, config, zoneIndex)
     IsDead = true
     ClearBody = config.clearBody
     talk = false
+    resetDeathInputRuntime()
+    clearDeathRespawnCallback(true)
 
     pcall(function()
         exports["lizz_playerhud"]:toggleHUD(false)
@@ -338,14 +470,121 @@ local function handleZoneDeath(zoneType, config, zoneIndex)
 end
 
 local isWarzoneTimerActive = false
+local DEAD_INPUT_POLL_MS = 25
+
+local function buildFormattedCoords(coords)
+    return {
+        x = coords.x,
+        y = coords.y,
+        z = coords.z
+    }
+end
+
+local function syncLastPosition(coords)
+    local formattedCoords = buildFormattedCoords(coords)
+    ESX.SetPlayerData('lastPosition', formattedCoords)
+    TriggerServerEvent('esx:updateLastPosition', formattedCoords)
+    return formattedCoords
+end
+
+local function getOnlineAmbulanceTotal()
+    local emsData = nil
+    pcall(function()
+        emsData = ESX.GetOnlineJobs('ambulance')
+    end)
+
+    if emsData and emsData.onlineTotal then
+        return tonumber(emsData.onlineTotal) or 0
+    end
+
+    return 0
+end
+
+local function getAvailableEventRespawnAccount()
+    local fineAmount = tonumber(Config.EventRespawnFineAmount) or 0
+    if ESX.GetAccountMoney("money") >= fineAmount then
+        return 'money'
+    end
+
+    if ESX.GetAccountMoney("bank") >= fineAmount then
+        return 'bank'
+    end
+
+    return nil
+end
+
+local function applyZoneTracking(markTracking)
+    if not markTracking then
+        return
+    end
+
+    pcall(markTracking)
+end
+
+local function moveDeadPlayerTo(coords, heading, hideRespawnKey)
+    local playerPed = PlayerPedId()
+    local formattedCoords = syncLastPosition(coords)
+
+    SetEntityCoordsNoOffset(playerPed, formattedCoords.x, formattedCoords.y, formattedCoords.z, false, false, false, true)
+    SetEntityHeading(playerPed, heading or 0.0)
+
+    if hideRespawnKey then
+        SendNUIMessage({
+            action = select(1, getDeathKey('respawn', 'G')),
+            hide = true
+        })
+    end
+
+    Wait(600)
+    pcall(function()
+        exports['lizz_freezeplayer']:TeleportTo(coords)
+    end)
+end
+
+local function reviveDeadPlayerToRespawn(account)
+    local playerPed = PlayerPedId()
+    TriggerServerEvent('esx_ambulancejob:setDeathStatus', false)
+    setDeathRemainState(nil)
+
+    local formattedCoords = syncLastPosition(Config.RespawnPoint.coords)
+    RespawnPed(playerPed, formattedCoords, Config.RespawnPoint.heading)
+    Wait(600)
+    TriggerServerEvent("esx_ambulancejob:payFineEvent", account)
+    pcall(function()
+        exports['lizz_freezeplayer']:TeleportTo(Config.RespawnPoint.coords)
+    end)
+end
+
+local function runZoneSpecialButtonLoop(options)
+    bindDeathRespawnCallback(function()
+        if options.requireOnlineEms and getOnlineAmbulanceTotal() >= 1 then
+            clearDeathRespawnCallback(true)
+            moveDeadPlayerTo(Config.EventTeleport.coords, Config.EventTeleport.heading, true)
+            applyZoneTracking(options.markTracking)
+            return
+        end
+
+        local account = getAvailableEventRespawnAccount()
+        if not account then
+            showNotify('เงินของคุณไม่เพียงพอ', 'error')
+            return
+        end
+
+        clearDeathRespawnCallback(true)
+        reviveDeadPlayerToRespawn(account)
+        if options.onAfterRespawn then
+            pcall(options.onAfterRespawn, account)
+        end
+        applyZoneTracking(options.markTracking)
+    end)
+end
+
 function startWarzoneTimer()
     if isWarzoneTimerActive then return end
     isWarzoneTimerActive = true
 
     local noAmbulanceTimer = ESX.Math.Round(Config.EarlyRespawnTimerWarzone / 1000)
     local noAmbulanceTimerMax = noAmbulanceTimer
-    local isPress = false
-    local shownG = false
 
     Citizen.CreateThread(function()
         while IsDead do
@@ -361,27 +600,12 @@ function startWarzoneTimer()
                 RespawnTime(_U("respawn_available_in", secondsToClock(math.ceil(noAmbulanceTimer))))
             else
                 RespawnTime("00:00")
-                if not shownG then
-                    shownG = true
-                    SendNUIMessage({
-                        action = select(1, getDeathKey('respawn', 'G'))
-                    })
-                end
-
-                -- เช็คปุ่ม G ให้เนียน
-                Citizen.CreateThread(function()
-                    while IsDead and not isPress do
-                        Citizen.Wait(5)
-                        if IsDisabledControlPressed(0, select(2, getDeathKey('respawn', 'G'))) then
-                            isPress = true
-                            TriggerEvent('esx_ambulancejob:reviveinwarzone')
-                            Citizen.Wait(1000)
-                            isWarzoneTimerActive = false
-                            break
-                        end
-                    end
+                bindDeathRespawnCallback(function()
+                    clearDeathRespawnCallback(true)
+                    TriggerEvent('esx_ambulancejob:reviveinwarzone')
+                    Citizen.Wait(1000)
+                    isWarzoneTimerActive = false
                 end)
-
                 break
             end
         end
@@ -390,490 +614,69 @@ function startWarzoneTimer()
 end
 
 function startAirdropSpecialButton()
-    local isPress = false
-    local shownG = false
-
-    Citizen.CreateThread(function()
-        while IsDead do
-            if not shownG then
-                shownG = true
-                SendNUIMessage({
-                    action = select(1, getDeathKey('respawn', 'G'))
-                })
-            end
-
-            Citizen.Wait(5)
-            if IsDisabledControlPressed(0, select(2, getDeathKey('respawn', 'G'))) and not isPress then
-                isPress = true
-
-                -- เรียก exit function
-                local success, errors = exports["xcore-airdrop"]:useExit()
-                if success == false then
-                    local errorMessage = 'ไม่สามารถออกจาก แอร์ดรอป ได้'
-                    if errors and errors.status then
-                        if errors.status == 'NOT_IN_AIRDROP' then
-                            errorMessage = 'คุณไม่อยู่ในแอร์ดรอป'
-                        elseif errors.status == 'INVALID_AIRDROP' then
-                            errorMessage = 'ไม่พบแอร์ดรอป ที่คุณอยู่'
-                        elseif errors.status == 'TELEPORT_DISABLED' then
-                            errorMessage = 'ระบบแอร์ดรอป นี้ถูกปิดไว้'
-                        end
-                    end
-                    ESX.ShowNotification(errorMessage, 'error')
-                    isPress = false
-                elseif success then
-                    ESX.ShowNotification('โหลดข้อมูลของท่านเสร็จสิ้น', 'success')
+    bindDeathRespawnCallback(function()
+        local success, errors = exports["xcore-airdrop"]:useExit()
+        if success == false then
+            local errorMessage = 'ไม่สามารถออกจาก แอร์ดรอป ได้'
+            if errors and errors.status then
+                if errors.status == 'NOT_IN_AIRDROP' then
+                    errorMessage = 'คุณไม่อยู่ในแอร์ดรอป'
+                elseif errors.status == 'INVALID_AIRDROP' then
+                    errorMessage = 'ไม่พบแอร์ดรอป ที่คุณอยู่'
+                elseif errors.status == 'TELEPORT_DISABLED' then
+                    errorMessage = 'ระบบแอร์ดรอป นี้ถูกปิดไว้'
                 end
-
-                break
             end
+            showNotify(errorMessage, 'error')
+            return
+        end
+
+        clearDeathRespawnCallback(true)
+        if success then
+            showNotify('โหลดข้อมูลของท่านเสร็จสิ้น', 'success')
         end
     end)
 end
 
 function startStelshopSpecialButton()
-    local isPress = false
-    local shownG = false
-
-    Citizen.CreateThread(function()
-        while IsDead do
-            if not shownG then
-                shownG = true
-                SendNUIMessage({
-                    action = select(1, getDeathKey('respawn', 'G'))
-                })
-            end
-
-            Citizen.Wait(5)
-            if IsDisabledControlPressed(0, select(2, getDeathKey('respawn', 'G'))) and not isPress then
-                local playerPed = PlayerPedId()
-                local cashMoney = ESX.GetAccountMoney("money")
-                local bankMoney = ESX.GetAccountMoney("bank")
-                local fineAmount = Config.EventRespawnFineAmount
-                
-                if cashMoney >= fineAmount then
-                    -- มีเงินในตัวพอ
-                    isPress = true
-                    TriggerEvent("esx_ambulancejob:revive")
-                    Wait(1000)
-                    TriggerServerEvent('esx_ambulancejob:setDeathStatus', false)
-
-                    local formattedCoords = {
-                        x = Config.RespawnPoint.coords.x,
-                        y = Config.RespawnPoint.coords.y,
-                        z = Config.RespawnPoint.coords.z
-                    }
-                    ESX.SetPlayerData('lastPosition', formattedCoords)
-                    TriggerServerEvent('esx:updateLastPosition', formattedCoords)
-                    RespawnPed(playerPed, formattedCoords, Config.RespawnPoint.heading)
-                    Wait(600)
-                    TriggerServerEvent("esx_ambulancejob:payFineEvent", "money")
-                    exports['ishop_stelshops']:exit()
-                    exports['lizz_freezeplayer']:TeleportTo(Config.RespawnPoint.coords)
-                    break
-                elseif bankMoney >= fineAmount then
-                    -- มีเงินในธนาคารพอ
-                    isPress = true
-                    TriggerEvent("esx_ambulancejob:revive")
-                    Wait(1000)
-                    TriggerServerEvent('esx_ambulancejob:setDeathStatus', false)
-
-                    local formattedCoords = {
-                        x = Config.RespawnPoint.coords.x,
-                        y = Config.RespawnPoint.coords.y,
-                        z = Config.RespawnPoint.coords.z
-                    }
-                    ESX.SetPlayerData('lastPosition', formattedCoords)
-                    TriggerServerEvent('esx:updateLastPosition', formattedCoords)
-                    RespawnPed(playerPed, formattedCoords, Config.RespawnPoint.heading)
-                    Wait(600)
-                    TriggerServerEvent("esx_ambulancejob:payFineEvent", "bank")
-                    exports['ishop_stelshops']:exit()
-                    exports['lizz_freezeplayer']:TeleportTo(Config.RespawnPoint.coords)
-                    break
-                else
-                    -- ไม่มีเงินทั้งสอง
-                    ESX.ShowNotification('เงินของคุณไม่เพียงพอ', 'error')
-                    Wait(1000)
-                end
-            end
+    runZoneSpecialButtonLoop({
+        onAfterRespawn = function()
+            exports['ishop_stelshops']:exit()
         end
-    end)
+    })
 end
 
 function startReplightSpecialButton(replightIndex)
-    local isPress = false
-    local shownG = false
-
-    Citizen.CreateThread(function()
-        while IsDead do
-            if not shownG then
-                shownG = true
-                SendNUIMessage({
-                    action = select(1, getDeathKey('respawn', 'G'))
-                })
-            end
-
-            Citizen.Wait(5)
-            if IsDisabledControlPressed(0, select(2, getDeathKey('respawn', 'G'))) and not isPress then
-                local playerPed = PlayerPedId()
-                
-                -- ตรวจสอบว่ามีหมอออนไลน์หรือไม่
-                local emsData = nil
-                local ems = 0
-                pcall(function()
-                    emsData = ESX.GetOnlineJobs('ambulance')
-                end)
-                if emsData and emsData.onlineTotal then
-                    ems = tonumber(emsData.onlineTotal) or 0
-                end
-                
-                if ems >= 1 then
-                    -- มีหมอออนไลน์ → ย้ายไปโรงพยาบาลแต่ไม่ Revive และไม่เสียเงิน
-                    isPress = true
-                    local formattedCoords = {
-                        x = Config.EventTeleport.coords.x,
-                        y = Config.EventTeleport.coords.y,
-                        z = Config.EventTeleport.coords.z
-                    }
-                    ESX.SetPlayerData('lastPosition', formattedCoords)
-                    TriggerServerEvent('esx:updateLastPosition', formattedCoords)
-                    -- ย้ายไปโรงพยาบาลโดยไม่ revive
-                    SetEntityCoordsNoOffset(playerPed, formattedCoords.x, formattedCoords.y, formattedCoords.z, false, false, false, true)
-                    SetEntityHeading(playerPed, Config.EventTeleport.heading)
-                    -- ปิด UI ปุ่ม G
-                    shownG = false
-                    SendNUIMessage({
-                        action = select(1, getDeathKey('respawn', 'G')),
-                        hide = true
-                    })
-                    Wait(600)
-                    exports['lizz_freezeplayer']:TeleportTo(Config.EventTeleport.coords)
-
-                    -- บันทึกสถานะการตาย (ถ้าเปิดใช้งานและมี index)
-                    if Config.EnableDuplicateCheck and replightIndex then
-                        pcall(function()
-                            exports["lizz_replight"]:setReplightDeathTracking(replightIndex)
-                        end)
-                    end
-                    break
-                else
-                    -- ไม่มีหมอออนไลน์ → ทำเหมือนเดิม (Revive + เสียเงิน)
-                    local cashMoney = ESX.GetAccountMoney("money")
-                    local bankMoney = ESX.GetAccountMoney("bank")
-                    local fineAmount = Config.EventRespawnFineAmount
-                    
-                    if cashMoney >= fineAmount then
-                        -- มีเงินในตัวพอ
-                        isPress = true
-                        TriggerEvent("esx_ambulancejob:revive")
-                        Wait(1000)
-                        TriggerServerEvent('esx_ambulancejob:setDeathStatus', false)
-
-                        local formattedCoords = {
-                            x = Config.RespawnPoint.coords.x,
-                            y = Config.RespawnPoint.coords.y,
-                            z = Config.RespawnPoint.coords.z
-                        }
-                        ESX.SetPlayerData('lastPosition', formattedCoords)
-                        TriggerServerEvent('esx:updateLastPosition', formattedCoords)
-                        RespawnPed(playerPed, formattedCoords, Config.RespawnPoint.heading)
-                        Wait(600)
-                        TriggerServerEvent("esx_ambulancejob:payFineEvent", "money")
-                        exports['lizz_freezeplayer']:TeleportTo(Config.RespawnPoint.coords)
-
-                        -- บันทึกสถานะการตาย (ถ้าเปิดใช้งานและมี index)
-                        if Config.EnableDuplicateCheck and replightIndex then
-                            pcall(function()
-                                exports["lizz_replight"]:setReplightDeathTracking(replightIndex)
-                            end)
-                        end
-                        break
-                    elseif bankMoney >= fineAmount then
-                        -- มีเงินในธนาคารพอ
-                        isPress = true
-                        TriggerEvent("esx_ambulancejob:revive")
-                        Wait(1000)
-                        TriggerServerEvent('esx_ambulancejob:setDeathStatus', false)
-
-                        local formattedCoords = {
-                            x = Config.RespawnPoint.coords.x,
-                            y = Config.RespawnPoint.coords.y,
-                            z = Config.RespawnPoint.coords.z
-                        }
-                        ESX.SetPlayerData('lastPosition', formattedCoords)
-                        TriggerServerEvent('esx:updateLastPosition', formattedCoords)
-                        RespawnPed(playerPed, formattedCoords, Config.RespawnPoint.heading)
-                        Wait(600)
-                        TriggerServerEvent("esx_ambulancejob:payFineEvent", "bank")
-                        exports['lizz_freezeplayer']:TeleportTo(Config.RespawnPoint.coords)
-
-                        -- บันทึกสถานะการตาย (ถ้าเปิดใช้งานและมี index)
-                        if Config.EnableDuplicateCheck and replightIndex then
-                            pcall(function()
-                                exports["lizz_replight"]:setReplightDeathTracking(replightIndex)
-                            end)
-                        end
-                        break
-                    else
-                        -- ไม่มีเงินทั้งสอง
-                        ESX.ShowNotification('เงินของคุณไม่เพียงพอ', 'error')
-                        Wait(1000)
-                    end
-                end
+    runZoneSpecialButtonLoop({
+        requireOnlineEms = true,
+        markTracking = function()
+            if Config.EnableDuplicateCheck and replightIndex then
+                exports["lizz_replight"]:setReplightDeathTracking(replightIndex)
             end
         end
-    end)
+    })
 end
 
 function startWaterpipeSpecialButton(waterpipeIndex)
-    local isPress = false
-    local shownG = false
-
-    Citizen.CreateThread(function()
-        while IsDead do
-            if not shownG then
-                shownG = true
-                SendNUIMessage({
-                    action = select(1, getDeathKey('respawn', 'G'))
-                })
-            end
-
-            Citizen.Wait(5)
-            if IsDisabledControlPressed(0, select(2, getDeathKey('respawn', 'G'))) and not isPress then
-                local playerPed = PlayerPedId()
-                
-                -- ตรวจสอบว่ามีหมอออนไลน์หรือไม่
-                local emsData = nil
-                local ems = 0
-                pcall(function()
-                    emsData = ESX.GetOnlineJobs('ambulance')
-                end)
-                if emsData and emsData.onlineTotal then
-                    ems = tonumber(emsData.onlineTotal) or 0
-                end
-                
-                if ems >= 1 then
-                    -- มีหมอออนไลน์ → ย้ายไปโรงพยาบาลแต่ไม่ Revive และไม่เสียเงิน
-                    isPress = true
-                    local formattedCoords = {
-                        x = Config.EventTeleport.coords.x,
-                        y = Config.EventTeleport.coords.y,
-                        z = Config.EventTeleport.coords.z
-                    }
-                    ESX.SetPlayerData('lastPosition', formattedCoords)
-                    TriggerServerEvent('esx:updateLastPosition', formattedCoords)
-                    -- ย้ายไปโรงพยาบาลโดยไม่ revive
-                    SetEntityCoordsNoOffset(playerPed, formattedCoords.x, formattedCoords.y, formattedCoords.z, false, false, false, true)
-                    SetEntityHeading(playerPed, Config.EventTeleport.heading)
-                    -- ปิด UI ปุ่ม G
-                    shownG = false
-                    SendNUIMessage({
-                        action = select(1, getDeathKey('respawn', 'G')),
-                        hide = true
-                    })
-                    Wait(600)
-                    exports['lizz_freezeplayer']:TeleportTo(Config.EventTeleport.coords)
-
-                    -- บันทึกสถานะการตาย (ถ้าเปิดใช้งานและมี index)
-                    if Config.EnableDuplicateCheck and waterpipeIndex then
-                        pcall(function()
-                            exports["lizz_waterpipe"]:setWaterpipeDeathTracking(waterpipeIndex)
-                        end)
-                    end
-                    break
-                else
-                    -- ไม่มีหมอออนไลน์ → ทำเหมือนเดิม (Revive + เสียเงิน)
-                    local cashMoney = ESX.GetAccountMoney("money")
-                    local bankMoney = ESX.GetAccountMoney("bank")
-                    local fineAmount = Config.EventRespawnFineAmount
-                    
-                    if cashMoney >= fineAmount then
-                        -- มีเงินในตัวพอ
-                        isPress = true
-                        TriggerEvent("esx_ambulancejob:revive")
-                        Wait(1000)
-                        TriggerServerEvent('esx_ambulancejob:setDeathStatus', false)
-
-                        local formattedCoords = {
-                            x = Config.RespawnPoint.coords.x,
-                            y = Config.RespawnPoint.coords.y,
-                            z = Config.RespawnPoint.coords.z
-                        }
-                        ESX.SetPlayerData('lastPosition', formattedCoords)
-                        TriggerServerEvent('esx:updateLastPosition', formattedCoords)
-                        RespawnPed(playerPed, formattedCoords, Config.RespawnPoint.heading)
-                        Wait(600)
-                        TriggerServerEvent("esx_ambulancejob:payFineEvent", "money")
-                        exports['lizz_freezeplayer']:TeleportTo(Config.RespawnPoint.coords)
-
-                        -- บันทึกสถานะการตาย (ถ้าเปิดใช้งานและมี index)
-                        if Config.EnableDuplicateCheck and waterpipeIndex then
-                            pcall(function()
-                                exports["lizz_waterpipe"]:setWaterpipeDeathTracking(waterpipeIndex)
-                            end)
-                        end
-                        break
-                    elseif bankMoney >= fineAmount then
-                        -- มีเงินในธนาคารพอ
-                        isPress = true
-                        TriggerEvent("esx_ambulancejob:revive")
-                        Wait(1000)
-                        TriggerServerEvent('esx_ambulancejob:setDeathStatus', false)
-
-                        local formattedCoords = {
-                            x = Config.RespawnPoint.coords.x,
-                            y = Config.RespawnPoint.coords.y,
-                            z = Config.RespawnPoint.coords.z
-                        }
-                        ESX.SetPlayerData('lastPosition', formattedCoords)
-                        TriggerServerEvent('esx:updateLastPosition', formattedCoords)
-                        RespawnPed(playerPed, formattedCoords, Config.RespawnPoint.heading)
-                        Wait(600)
-                        TriggerServerEvent("esx_ambulancejob:payFineEvent", "bank")
-                        exports['lizz_freezeplayer']:TeleportTo(Config.RespawnPoint.coords)
-
-                        -- บันทึกสถานะการตาย (ถ้าเปิดใช้งานและมี index)
-                        if Config.EnableDuplicateCheck and waterpipeIndex then
-                            pcall(function()
-                                exports["lizz_waterpipe"]:setWaterpipeDeathTracking(waterpipeIndex)
-                            end)
-                        end
-                        break
-                    else
-                        -- ไม่มีเงินทั้งสอง
-                        ESX.ShowNotification('เงินของคุณไม่เพียงพอ', 'error')
-                        Wait(1000)
-                    end
-                end
+    runZoneSpecialButtonLoop({
+        requireOnlineEms = true,
+        markTracking = function()
+            if Config.EnableDuplicateCheck and waterpipeIndex then
+                exports["lizz_waterpipe"]:setWaterpipeDeathTracking(waterpipeIndex)
             end
         end
-    end)
+    })
 end
 
 function startMegacementSpecialButton(megacementIndex)
-    local isPress = false
-    local shownG = false
-
-    Citizen.CreateThread(function()
-        while IsDead do
-            if not shownG then
-                shownG = true
-                SendNUIMessage({
-                    action = select(1, getDeathKey('respawn', 'G'))
-                })
-            end
-
-            Citizen.Wait(5)
-            if IsDisabledControlPressed(0, select(2, getDeathKey('respawn', 'G'))) and not isPress then
-                local playerPed = PlayerPedId()
-                
-                -- ตรวจสอบว่ามีหมอออนไลน์หรือไม่
-                local emsData = nil
-                local ems = 0
-                pcall(function()
-                    emsData = ESX.GetOnlineJobs('ambulance')
-                end)
-                if emsData and emsData.onlineTotal then
-                    ems = tonumber(emsData.onlineTotal) or 0
-                end
-                
-                if ems >= 1 then
-                    -- มีหมอออนไลน์ → ย้ายไปโรงพยาบาลแต่ไม่ Revive และไม่เสียเงิน
-                    isPress = true
-                    local formattedCoords = {
-                        x = Config.EventTeleport.coords.x,
-                        y = Config.EventTeleport.coords.y,
-                        z = Config.EventTeleport.coords.z
-                    }
-                    ESX.SetPlayerData('lastPosition', formattedCoords)
-                    TriggerServerEvent('esx:updateLastPosition', formattedCoords)
-                    -- ย้ายไปโรงพยาบาลโดยไม่ revive
-                    SetEntityCoordsNoOffset(playerPed, formattedCoords.x, formattedCoords.y, formattedCoords.z, false, false, false, true)
-                    SetEntityHeading(playerPed, Config.EventTeleport.heading)
-                    -- ปิด UI ปุ่ม G
-                    shownG = false
-                    SendNUIMessage({
-                        action = select(1, getDeathKey('respawn', 'G')),
-                        hide = true
-                    })
-                    Wait(600)
-                    exports['lizz_freezeplayer']:TeleportTo(Config.EventTeleport.coords)
-
-                    -- บันทึกสถานะการตาย (ถ้าเปิดใช้งานและมี index)
-                    if Config.EnableDuplicateCheck and megacementIndex then
-                        pcall(function()
-                            exports["lizz_megacement"]:setMegacementDeathTracking(megacementIndex)
-                        end)
-                    end
-                    break
-                else
-                    -- ไม่มีหมอออนไลน์ → ทำเหมือนเดิม (Revive + เสียเงิน)
-                    local cashMoney = ESX.GetAccountMoney("money")
-                    local bankMoney = ESX.GetAccountMoney("bank")
-                    local fineAmount = Config.EventRespawnFineAmount
-                    
-                    if cashMoney >= fineAmount then
-                        -- มีเงินในตัวพอ
-                        isPress = true
-                        TriggerEvent("esx_ambulancejob:revive")
-                        Wait(1000)
-                        TriggerServerEvent('esx_ambulancejob:setDeathStatus', false)
-
-                        local formattedCoords = {
-                            x = Config.RespawnPoint.coords.x,
-                            y = Config.RespawnPoint.coords.y,
-                            z = Config.RespawnPoint.coords.z
-                        }
-                        ESX.SetPlayerData('lastPosition', formattedCoords)
-                        TriggerServerEvent('esx:updateLastPosition', formattedCoords)
-                        RespawnPed(playerPed, formattedCoords, Config.RespawnPoint.heading)
-                        Wait(600)
-                        TriggerServerEvent("esx_ambulancejob:payFineEvent", "money")
-                        exports['lizz_freezeplayer']:TeleportTo(Config.RespawnPoint.coords)
-
-                        -- บันทึกสถานะการตาย (ถ้าเปิดใช้งานและมี index)
-                        if Config.EnableDuplicateCheck and megacementIndex then
-                            pcall(function()
-                                exports["lizz_megacement"]:setMegacementDeathTracking(megacementIndex)
-                            end)
-                        end
-                        break
-                    elseif bankMoney >= fineAmount then
-                        -- มีเงินในธนาคารพอ
-                        isPress = true
-                        TriggerEvent("esx_ambulancejob:revive")
-                        Wait(1000)
-                        TriggerServerEvent('esx_ambulancejob:setDeathStatus', false)
-
-                        local formattedCoords = {
-                            x = Config.RespawnPoint.coords.x,
-                            y = Config.RespawnPoint.coords.y,
-                            z = Config.RespawnPoint.coords.z
-                        }
-                        ESX.SetPlayerData('lastPosition', formattedCoords)
-                        TriggerServerEvent('esx:updateLastPosition', formattedCoords)
-                        RespawnPed(playerPed, formattedCoords, Config.RespawnPoint.heading)
-                        Wait(600)
-                        TriggerServerEvent("esx_ambulancejob:payFineEvent", "bank")
-                        exports['lizz_freezeplayer']:TeleportTo(Config.RespawnPoint.coords)
-
-                        -- บันทึกสถานะการตาย (ถ้าเปิดใช้งานและมี index)
-                        if Config.EnableDuplicateCheck and megacementIndex then
-                            pcall(function()
-                                exports["lizz_megacement"]:setMegacementDeathTracking(megacementIndex)
-                            end)
-                        end
-                        break
-                    else
-                        -- ไม่มีเงินทั้งสอง
-                        ESX.ShowNotification('เงินของคุณไม่เพียงพอ', 'error')
-                        Wait(1000)
-                    end
-                end
+    runZoneSpecialButtonLoop({
+        requireOnlineEms = true,
+        markTracking = function()
+            if Config.EnableDuplicateCheck and megacementIndex then
+                exports["lizz_megacement"]:setMegacementDeathTracking(megacementIndex)
             end
         end
-    end)
+    })
 end
 
 AddEventHandler('esx:onPlayerDeath', function(data)
@@ -1009,6 +812,8 @@ end
 function OnPlayerDeath()
 	IsDead = true
     talk = false
+    resetDeathInputRuntime()
+    clearDeathRespawnCallback(true)
     ESX.UI.Menu.CloseAll()
     TriggerServerEvent('esx_ambulancejob:setDeathStatus', true)
     pcall(function ()
@@ -1036,12 +841,8 @@ function OnPlayerDeath()
 		local emsCount = success and response and response.emsCount or 0
 		if (tonumber(emsCount) or 0) >= 1 then
 			startDeathTimer(dynamicTimerMs)
-			startDistressSignal()
-            startDistressSignalGang()
-            clearBodyVoice()
         else
             startNoAmbulanceTimer()
-            clearBodyVoice()
             SetTimeout(500, function()
                 sendSignalUi(true)
                 gangRequest(true)
@@ -1052,9 +853,6 @@ function OnPlayerDeath()
 	if not requested then
 		-- fallback ป้องกันเคส request ไม่ถูกส่ง (cooldown/pending) จนปุ่มกับ timer ไม่เริ่ม
 		startDeathTimer()
-		startDistressSignal()
-		startDistressSignalGang()
-		clearBodyVoice()
 	end
 
 	startBodyStabilizationSequence()
@@ -1074,175 +872,6 @@ Citizen.CreateThread(function()
 		AddTextComponentString('<font face="dbheavent">Hospital</font>')
 		EndTextCommandSetBlipName(blip)
 	end
-end)
-
-local AmbulancePlayerBlips = {}
-local AmbulanceBlipFlashState = false
-
-local function toBool(value, default)
-    if type(value) == 'boolean' then
-        return value
-    end
-
-    if type(value) == 'number' then
-        return value ~= 0
-    end
-
-    if type(value) == 'string' then
-        local normalized = string.lower(value)
-        if normalized == 'true' or normalized == '1' or normalized == 'yes' or normalized == 'on' then
-            return true
-        end
-        if normalized == 'false' or normalized == '0' or normalized == 'no' or normalized == 'off' then
-            return false
-        end
-    end
-
-    return default
-end
-
-local function getAmbulancePlayerBlipConfig()
-    local cfg = Config.AmbulancePlayerBlip or {}
-    local display = cfg.display or {}
-    local colors = cfg.colors or {}
-    local text = cfg.text or {}
-
-    return {
-        enabled = toBool(cfg.enabled, true),
-        refreshTargetsMs = tonumber(cfg.refreshTargetsMs) or 5000,
-        refreshBlipMs = tonumber(cfg.refreshBlipMs) or 500,
-        flashColorA = tonumber(cfg.flashColorA) or 1,
-        flashColorB = tonumber(cfg.flashColorB) or 3,
-        sprite = tonumber(display.sprite) or 1,
-        helicopterSprite = tonumber(display.helicopterSprite) or 43,
-        scale = tonumber(display.scale) or 0.9,
-        category = tonumber(display.category) or 7,
-        shortRange = toBool(display.shortRange, false),
-        colorOnFoot = tonumber(colors.onFoot) or 2,
-        colorInVehicle = tonumber(colors.inVehicle) or 3,
-        colorInHelicopter = tonumber(colors.inHelicopter) or 5,
-        textPrefix = text.prefix or 'EMS',
-        textOnFoot = text.onFoot or 'เดินเท้า',
-        textInVehicle = text.inVehicle or 'อยู่บนรถ',
-        textInHelicopter = text.inHelicopter or 'อยู่บนเฮลิคอปเตอร์',
-        silentLightSuffix = text.silentLightSuffix or ' (Silent Light)'
-    }
-end
-
-clearAmbulancePlayerBlips = function()
-    for _, blip in pairs(AmbulancePlayerBlips) do
-        if blip and DoesBlipExist(blip) then
-            RemoveBlip(blip)
-        end
-    end
-    AmbulancePlayerBlips = {}
-end
-
-local function getMedicBlipStatus(ped, blipCfg)
-    local statusText = blipCfg.textOnFoot
-    local blipColor = blipCfg.colorOnFoot
-    local blipSprite = blipCfg.sprite
-
-    local veh = GetVehiclePedIsIn(ped, false)
-    if veh and veh ~= 0 and DoesEntityExist(veh) then
-        local vehModel = GetEntityModel(veh)
-        local isHeli = IsThisModelAHeli(vehModel) or GetVehicleClass(veh) == 15
-
-        if isHeli then
-            statusText = blipCfg.textInHelicopter
-            blipColor = blipCfg.colorInHelicopter
-            blipSprite = blipCfg.helicopterSprite
-        else
-            statusText = blipCfg.textInVehicle
-            blipColor = blipCfg.colorInVehicle
-        end
-
-        if IsVehicleSirenOn(veh) then
-            statusText = statusText .. blipCfg.silentLightSuffix
-            blipColor = AmbulanceBlipFlashState and blipCfg.flashColorA or blipCfg.flashColorB
-        end
-    end
-
-    return statusText, blipColor, blipSprite
-end
-
-refreshAmbulanceBlipTargets = function(force)
-    local blipCfg = getAmbulancePlayerBlipConfig()
-    if not blipCfg.enabled or not ESX.PlayerData or not ESX.PlayerData.job or ESX.PlayerData.job.name ~= 'ambulance' then
-        AmbulanceBlipTargets = {}
-        clearAmbulancePlayerBlips()
-        return
-    end
-
-    if force then
-        CoreRequestLastCall['getAmbulanceBlipTargets'] = 0
-    end
-
-    ApexServerRequest('getAmbulanceBlipTargets', nil, function(success, targets)
-        AmbulanceBlipTargets = (success and targets) or {}
-    end)
-end
-RegisterNetEvent('esx_ambulancejob:refreshBlipTargets', function()
-    refreshAmbulanceBlipTargets(true)
-end)
-
-Citizen.CreateThread(function()
-    while true do
-        local blipCfg = getAmbulancePlayerBlipConfig()
-        if blipCfg.enabled and ESX.PlayerData and ESX.PlayerData.job and ESX.PlayerData.job.name == 'ambulance' then
-            AmbulanceBlipFlashState = not AmbulanceBlipFlashState
-            local activeTarget = {}
-
-            for _, target in ipairs(AmbulanceBlipTargets) do
-                local serverId = tonumber(target.id)
-                if serverId and serverId ~= GetPlayerServerId(PlayerId()) then
-                    activeTarget[serverId] = true
-                    local playerId = GetPlayerFromServerId(serverId)
-
-                    if playerId and playerId ~= -1 and NetworkIsPlayerActive(playerId) then
-                        local ped = GetPlayerPed(playerId)
-                        if ped and ped ~= 0 and DoesEntityExist(ped) then
-                            local blip = AmbulancePlayerBlips[serverId]
-                            if not blip or not DoesBlipExist(blip) then
-                                blip = AddBlipForEntity(ped)
-                                AmbulancePlayerBlips[serverId] = blip
-                                SetBlipSprite(blip, blipCfg.sprite)
-                                SetBlipScale(blip, blipCfg.scale)
-                                SetBlipCategory(blip, blipCfg.category)
-                                SetBlipAsShortRange(blip, blipCfg.shortRange)
-                            end
-
-                            local statusText, blipColor, blipSprite = getMedicBlipStatus(ped, blipCfg)
-                            SetBlipSprite(blip, blipSprite)
-                            SetBlipScale(blip, blipCfg.scale)
-                            SetBlipCategory(blip, blipCfg.category)
-                            SetBlipAsShortRange(blip, blipCfg.shortRange)
-                            SetBlipColour(blip, blipColor)
-
-                            local playerName = target.name or GetPlayerName(playerId) or ('ID ' .. tostring(serverId))
-                            BeginTextCommandSetBlipName('STRING')
-                            AddTextComponentString(('%s %s - %s'):format(blipCfg.textPrefix, playerName, statusText))
-                            EndTextCommandSetBlipName(blip)
-                        end
-                    end
-                end
-            end
-
-            for serverId, blip in pairs(AmbulancePlayerBlips) do
-                if not activeTarget[serverId] then
-                    if blip and DoesBlipExist(blip) then
-                        RemoveBlip(blip)
-                    end
-                    AmbulancePlayerBlips[serverId] = nil
-                end
-            end
-
-            Citizen.Wait(math.max(100, blipCfg.refreshBlipMs))
-        else
-            clearAmbulancePlayerBlips()
-            Citizen.Wait(1000)
-        end
-    end
 end)
 
 -- Disable most inputs when dead
@@ -1282,63 +911,109 @@ Citizen.CreateThread(function()
                     end
                 end
             end
-            Citizen.Wait(5)
+            Citizen.Wait(DEAD_INPUT_POLL_MS)
         end
     end
 end)
 
-function clearBodyVoice()
-    local isClearingBody = false
-    local isRequestingTalk = false
-    local lastLogicCheck = GetGameTimer()
+Citizen.CreateThread(function()
+    local keyState = {
+        respawn = false,
+        distress = false,
+        gang = false,
+        clearBody = false,
+        requestTalk = false
+    }
 
-    Citizen.CreateThread(function()
-        while IsDead do
-            Citizen.Wait(5)
-
-            -- ปุ่ม X
-            if IsDisabledControlPressed(0, select(2, getDeathKey('clearBody', 'X'))) and ClearBody and not isClearingBody then
-                isClearingBody = true
-                ClearBody = false
-                clearBodyUi(true)
-                local playerPed = PlayerPedId()
-                FreezeEntityPosition(playerPed, false)
-                ClearPedTasksImmediately(playerPed)
-                playClearBodyBounce()
-
-                local clearBodyCooldownMs = getDeathKeyCooldownMs('clearBody', 30)
-                SetTimeout(clearBodyCooldownMs, function()
-                    if IsDead then
-                        clearBodyUi(false)
-                        ClearBody = true
-                    end
-                    isClearingBody = false
-                end)
+    while true do
+        if not IsDead then
+            for actionName, _ in pairs(keyState) do
+                keyState[actionName] = false
             end
+            Citizen.Wait(500)
+        else
+            Citizen.Wait(DEAD_INPUT_POLL_MS)
 
-            -- ปุ่ม R
-            if IsDisabledControlPressed(0, select(2, getDeathKey('requestTalk', 'R'))) and not talk and not isRequestingTalk then
-                local now = GetGameTimer()
-                if now - lastLogicCheck >= 1000 then
-                    local player, distance = ESX.Game.GetClosestPlayer()
-                    if player ~= -1 and distance < 3.0 then
-                        isRequestingTalk = true
-                        requestTalk(true)
-                        TriggerServerEvent('esx_ambulancejob:requestTalk', GetPlayerServerId(player))
+            if not IsInBlockZone() then
+                local respawnPressed = IsDisabledControlPressed(0, select(2, getDeathKey('respawn', 'G')))
+                if respawnPressed and not keyState.respawn and DeathInputRuntime.respawnCallback then
+                    keyState.respawn = true
+                    DeathInputRuntime.respawnCallback()
+                elseif not respawnPressed then
+                    keyState.respawn = false
+                end
 
-                        local requestTalkCooldownMs = getDeathKeyCooldownMs('requestTalk', 180)
-                        SetTimeout(requestTalkCooldownMs, function()
-                            requestTalk(false)
-                            isRequestingTalk = false
-                        end)
-                    else
-                        ESX.ShowNotification(_U('no_players'))
-                    end
-                    lastLogicCheck = now
+                local distressPressed = IsDisabledControlPressed(0, select(2, getDeathKey('distress', 'M')))
+                if distressPressed and not keyState.distress then
+                    keyState.distress = true
+                    handleDistressInput()
+                elseif not distressPressed then
+                    keyState.distress = false
+                end
+
+                local gangPressed = IsDisabledControlPressed(0, select(2, getDeathKey('gang', 'Q')))
+                if gangPressed and not keyState.gang then
+                    keyState.gang = true
+                    handleGangDistressInput()
+                elseif not gangPressed then
+                    keyState.gang = false
+                end
+
+                local talkPressed = IsDisabledControlPressed(0, select(2, getDeathKey('requestTalk', 'R')))
+                if talkPressed and not keyState.requestTalk then
+                    keyState.requestTalk = true
+                    handleRequestTalkInput()
+                elseif not talkPressed then
+                    keyState.requestTalk = false
                 end
             end
+
+            local clearBodyPressed = IsDisabledControlPressed(0, select(2, getDeathKey('clearBody', 'X')))
+            if clearBodyPressed and not keyState.clearBody then
+                keyState.clearBody = true
+                handleClearBodyInput()
+            elseif not clearBodyPressed then
+                keyState.clearBody = false
+            end
         end
-    end)
+    end
+end)
+
+handleClearBodyInput = function()
+    if not ClearBody or DeathInputRuntime.clearBodyBusy then
+        return
+    end
+
+    ClearBody = false
+    local playerPed = PlayerPedId()
+    FreezeEntityPosition(playerPed, false)
+    ClearPedTasksImmediately(playerPed)
+    playClearBodyBounce()
+
+    local clearBodyCooldownMs = getDeathKeyCooldownMs('clearBody', 30)
+    triggerDeathActionCooldown('clearBody', clearBodyCooldownMs)
+end
+
+handleRequestTalkInput = function()
+    if talk or DeathInputRuntime.requestTalkBusy then
+        return
+    end
+
+    local now = GetGameTimer()
+    if now - DeathInputRuntime.requestTalkLastCheck < 1000 then
+        return
+    end
+
+    DeathInputRuntime.requestTalkLastCheck = now
+
+    local player, distance = ESX.Game.GetClosestPlayer()
+    if player == -1 or distance >= 3.0 then
+        showNotify(_U('no_players'))
+        return
+    end
+
+    TriggerServerEvent('esx_ambulancejob:requestTalk', GetPlayerServerId(player))
+    triggerDeathActionCooldown('requestTalk', getDeathKeyCooldownMs('requestTalk', 180))
 end
 
 RegisterNetEvent('esx_ambulancejob:requesToTalk')
@@ -1382,7 +1057,7 @@ AddEventHandler('esx_ambulancejob:updateTalk', function(time)
         description = 'ได้รับอนุญาตให้พูดแล้ว'
         requestTalk(true) -- disable ปุ่ม R ตลอด
 		talkingSetui(true)
-        ESX.ShowNotification(description, types)
+        showNotify(description, types)
 
     else
         description = 'ไม่ได้รับอนุญาตให้พูด'
@@ -1392,7 +1067,7 @@ AddEventHandler('esx_ambulancejob:updateTalk', function(time)
         SetTimeout(3 * 60 * 1000, function() -- รอ 3 นาที reset
             requestTalk(false)
         end)
-        ESX.ShowNotification(description, types)
+        showNotify(description, types)
     end
 end)
 
@@ -1464,107 +1139,82 @@ AddEventHandler('esx_ambulancejob:useItem', function(itemName)
 	end
 end)
 
-function startDistressSignal()
-    local nextAllowedTime = 0
+handleDistressInput = function()
+    local now = GetGameTimer()
+    if now < DeathInputRuntime.distressNextAllowed then
+        local remainSec = math.ceil((DeathInputRuntime.distressNextAllowed - now) / 1000)
+        showNotify(('รออีก %s วินาที ถึงจะกดแจ้งเคสได้อีกครั้ง'):format(remainSec), 'error')
+        return
+    end
 
-    Citizen.CreateThread(function()
-        while IsDead do
-            Citizen.Wait(5)
-            if IsDisabledControlPressed(0, select(2, getDeathKey('distress', 'M'))) then
-                local now = GetGameTimer()
-                if now < nextAllowedTime then
-                    local remainSec = math.ceil((nextAllowedTime - now) / 1000)
-                    ESX.ShowNotification(('รออีก %s วินาที ถึงจะกดแจ้งเคสได้อีกครั้ง'):format(remainSec), 'error')
-                else
-                    local cooldownMs = getDeathKeyCooldownMs('distress', 180)
-                    if cooldownMs < 1000 then cooldownMs = 1000 end
+    local cooldownMs = getDeathKeyCooldownMs('distress', 180)
+    if cooldownMs < 1000 then cooldownMs = 1000 end
 
-                    nextAllowedTime = now + cooldownMs
-                    sendSignalUi(true)
+    local alertPayload = {
+        type = 'normal',
+        text = 'ผู้เล่นต้องการความช่วยเหลือด่วน'
+    }
 
-                    local alertPayload = {
-                        type = 'normal',
-                        text = 'ผู้เล่นต้องการความช่วยเหลือด่วน'
-                    }
+    if bodywarp then
+        pcall(function()
+            exports.Giant_Policereport:PoliceReport('bodybag')
+        end)
+        alertPayload.type = 'bodybag'
+        alertPayload.text = 'แจ้งเคสอุ้มศพ'
+    end
 
-                    if bodywarp then
-                        pcall(function()
-                            exports.Giant_Policereport:PoliceReport('bodybag')
-                        end)
-                        alertPayload.type = 'bodybag'
-                        alertPayload.text = 'แจ้งเคสอุ้มศพ'
-                    end
-
-                    local sentToMedic = pcall(function()
-                        exports['APEX-MedicReport']:SendAlert(alertPayload)
-                    end)
-
-                    if not sentToMedic then
-                        ESX.ShowNotification('ไม่สามารถส่งเคสไปยังระบบหมอได้', 'error')
-                    end
-
-                    SetTimeout(cooldownMs, function()
-                        if IsDead then
-                            sendSignalUi(false)
-                        end
-                    end)
-                end
-            end
-        end
+    local sentToMedic = pcall(function()
+        exports['APEX-MedicReport']:SendAlert(alertPayload)
     end)
+
+    if not sentToMedic then
+        showNotify('ไม่สามารถส่งเคสไปยังระบบหมอได้', 'error')
+        return
+    end
+
+    triggerDeathActionCooldown('distress', cooldownMs)
 end
 
-function startDistressSignalGang()
-    local nextAllowedTime = 0
+handleGangDistressInput = function()
+    local now = GetGameTimer()
+    if now < DeathInputRuntime.gangNextAllowed then
+        local remainSec = math.ceil((DeathInputRuntime.gangNextAllowed - now) / 1000)
+        showNotify(('รออีก %s วินาที ถึงจะส่งสัญญาณแก๊งได้อีกครั้ง'):format(remainSec), 'error')
+        return
+    end
 
-    Citizen.CreateThread(function()
-        while IsDead do
-            Citizen.Wait(5)
-            if IsDisabledControlPressed(0, select(2, getDeathKey('gang', 'Q'))) then
-                local now = GetGameTimer()
-                if now < nextAllowedTime then
-                    local remainSec = math.ceil((nextAllowedTime - now) / 1000)
-                    ESX.ShowNotification(('รออีก %s วินาที ถึงจะส่งสัญญาณแก๊งได้อีกครั้ง'):format(remainSec), 'error')
-                else
-                    local gangData = exports['xcore-gang']:GetPlayerGangId()
-                    if not gangData then
-                        gangRequest(true)
-                        ESX.ShowNotification('คุณไม่มีแก๊ง ไม่สามารถส่งสัญญาณได้', 'error')
-                    else
-                        local requiredItems = { "gps_gang" }
-                        local hasAnyItem = false
-                        for _, item in ipairs(requiredItems) do
-                            if checkHasItem(item, 1) then
-                                hasAnyItem = true
-                                break
-                            end
-                        end
+    local gangData = exports['xcore-gang']:GetPlayerGangId()
+    if not gangData then
+        gangRequest(true)
+        showNotify('คุณไม่มีแก๊ง ไม่สามารถส่งสัญญาณได้', 'error')
+        return
+    end
 
-                        if not hasAnyItem then
-                            gangRequest(true)
-                            ESX.ShowNotification('คุณไม่มีอุปกรณ์ส่งสัญญาณ', 'error')
-                        else
-                            local gangCooldownMs = getDeathKeyCooldownMs('gang', 180)
-                            if gangCooldownMs < 1000 then gangCooldownMs = 1000 end
-
-                            nextAllowedTime = now + gangCooldownMs
-                            gangRequest(true)
-
-                            if bodywarp then
-                                TriggerEvent("lizz_gangalert:alertNet", "bodybag")
-                            else
-                                TriggerEvent("lizz_gangalert:alertNet", "gps")
-                            end
-
-                            SetTimeout(gangCooldownMs, function()
-                                gangRequest(false)
-                            end)
-                        end
-                    end
-                end
-            end
+    local requiredItems = { "gps_gang" }
+    local hasAnyItem = false
+    for _, item in ipairs(requiredItems) do
+        if checkHasItem(item, 1) then
+            hasAnyItem = true
+            break
         end
-    end)
+    end
+
+    if not hasAnyItem then
+        gangRequest(true)
+        showNotify('คุณไม่มีอุปกรณ์ส่งสัญญาณ', 'error')
+        return
+    end
+
+    local gangCooldownMs = getDeathKeyCooldownMs('gang', 180)
+    if gangCooldownMs < 1000 then gangCooldownMs = 1000 end
+
+    if bodywarp then
+        TriggerEvent("lizz_gangalert:alertNet", "bodybag")
+    else
+        TriggerEvent("lizz_gangalert:alertNet", "gps")
+    end
+
+    triggerDeathActionCooldown('gang', gangCooldownMs)
 end
 function secondsToClock(seconds)
     local seconds = tonumber(seconds)
@@ -1606,8 +1256,6 @@ end
 function startNoAmbulanceTimer()
     local noAmbulanceTimer = ESX.Math.Round(Config.EarlyRespawnTimerNoEms / 1000)
     local noAmbulanceTimerMax = noAmbulanceTimer
-    local isPress = false
-    local shownG = false
 
     -- update progress bar
     Citizen.CreateThread(function()
@@ -1630,22 +1278,13 @@ function startNoAmbulanceTimer()
                 Citizen.Wait(250)
                 RespawnTime(_U("respawn_available_in", secondsToClock(math.ceil(noAmbulanceTimer))))
             else
-                if not shownG then
-                    shownG = true
-                    SendNUIMessage({
-                        action = select(1, getDeathKey('respawn', 'G'))
-                    })
-                end
-
+                bindDeathRespawnCallback(function()
+                    clearDeathRespawnCallback(true)
+                    respawnAtConfiguredPoint()
+                end)
                 RespawnTime("00:00")
                 setDeathRemainState(0)
-
-                Citizen.Wait(5)
-                if IsDisabledControlPressed(0, select(2, getDeathKey('respawn', 'G'))) and not isPress then
-                    isPress = true
-                    respawnAtConfiguredPoint()
-                    break
-                end
+                break
             end
         end
     end)
@@ -1658,8 +1297,6 @@ local bleedoutTimer
 
 function startDeathTimer(dynamicTimerMs)
     local canPayFine = false
-    local shownG = false
-    local isPress = false
 
     if Config.EarlyRespawnFine then
         ApexServerRequest('checkBalance', nil, function(success, canPay)
@@ -1690,22 +1327,13 @@ function startDeathTimer(dynamicTimerMs)
                 })
                 RespawnTime(_U("respawn_available_in", secondsToClock(math.ceil(earlySpawnTimer))))
             else
-                if dynamicTimerEnabled and not shownG then
-                    shownG = true
-                    SendNUIMessage({
-                        action = select(1, getDeathKey('respawn', 'G'))
-                    })
-                end
-
                 if dynamicTimerEnabled then
+                    bindDeathRespawnCallback(function()
+                        clearDeathRespawnCallback(true)
+                        RemoveItemsAfterRPDeath()
+                    end)
                     RespawnTime("00:00")
                     setDeathRemainState(bleedoutTimer)
-
-                    if IsDisabledControlPressed(0, select(2, getDeathKey('respawn', 'G'))) and not isPress then
-                        isPress = true
-                        RemoveItemsAfterRPDeath()
-                        break
-                    end
                 elseif bleedoutTimer > 0 then
                     bleedoutTimer = bleedoutTimer - 0.25
                     setDeathRemainState(bleedoutTimer)
@@ -1741,6 +1369,8 @@ end
 
 function RemoveItemsAfterRPDeath()
     TriggerServerEvent('esx_ambulancejob:setDeathStatus', false)
+    resetDeathInputRuntime()
+    clearDeathRespawnCallback(true)
     setDeathRemainState(nil)
 
     Citizen.CreateThread(function()
@@ -1814,6 +1444,8 @@ AddEventHandler('esx_ambulancejob:reviveinwarzone', function()
     local playerPed = PlayerPedId()
 
 	TriggerServerEvent('esx_ambulancejob:setDeathStatus', false)
+    resetDeathInputRuntime()
+    clearDeathRespawnCallback(true)
 	setDeathRemainState(nil)
 
 	Citizen.CreateThread(function()
@@ -1837,6 +1469,8 @@ AddEventHandler('esx_ambulancejob:revive', function()
     local playerPed = PlayerPedId()
 
 	TriggerServerEvent('esx_ambulancejob:setDeathStatus', false)
+    resetDeathInputRuntime()
+    clearDeathRespawnCallback(true)
 	setDeathRemainState(nil)
 
 	Citizen.CreateThread(function()
@@ -1859,8 +1493,10 @@ end)
 RegisterNetEvent('esx_ambulancejob:reviveall')
 AddEventHandler('esx_ambulancejob:reviveall', function()
 	local playerPed = PlayerPedId()
- 	if IsDead  then
+	if IsDead  then
 		TriggerServerEvent('esx_ambulancejob:setDeathStatus', false)
+        resetDeathInputRuntime()
+        clearDeathRespawnCallback(true)
 		setDeathRemainState(nil)
 
 		Citizen.CreateThread(function()
@@ -1932,13 +1568,13 @@ end
 
 RegisterCommand('emsrespawntimer', function()
     if not ESX.PlayerData.job or ESX.PlayerData.job.name ~= 'ambulance' then
-        ESX.ShowNotification('คำสั่งนี้สำหรับหมอเท่านั้น', 'error')
+        showNotify('คำสั่งนี้สำหรับหมอเท่านั้น', 'error')
         return
     end
 
     ApexServerRequest('getDynamicRespawnSettings', nil, function(success, settings)
         if not success or not settings or not settings.enabled then
-            ESX.ShowNotification('ระบบปรับเวลาเกิดอัตโนมัติถูกปิดอยู่', 'error')
+            showNotify('ระบบปรับเวลาเกิดอัตโนมัติถูกปิดอยู่', 'error')
             return
         end
 
@@ -1959,7 +1595,7 @@ RegisterCommand('emsrespawntimer', function()
         local emsMulti = tonumber(input[4])
 
         if not playerOne or not playerMulti or not emsOne or not emsMulti then
-            ESX.ShowNotification('กรุณาใส่เวลาเป็นตัวเลข', 'error')
+            showNotify('กรุณาใส่เวลาเป็นตัวเลข', 'error')
             return
         end
 

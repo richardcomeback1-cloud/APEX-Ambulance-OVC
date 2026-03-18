@@ -48,11 +48,17 @@ end
 
 
 local function pushNotify(text, notifyType, notifyTime)
-	exports['APEX-AllNotify']:AddNotify({
-		type = notifyType or 'info',
-		text = text,
-		time = notifyTime or 3000
-	})
+	local ok = pcall(function()
+		exports['APEX-AllNotify']:AddNotify({
+			type = notifyType or 'info',
+			text = text,
+			time = notifyTime or 3000
+		})
+	end)
+
+	if not ok then
+		ESX.ShowNotification(text)
+	end
 end
 
 
@@ -203,44 +209,23 @@ end
 
 
 local function getBillingMenuConfig()
-	local defaults = {
-		Revive = {
-			{ label = 'ชุบชีวิตทั่วไป', value = 1000 },
-			{ label = 'ชุบนอกเมือง', value = 1500 },
-			{ label = 'ชุบเมืองบน', value = 2000 },
-			{ label = 'ชุบพื้นที่เข้าถึงยาก', value = 3000 },
-			{ label = 'ชุบทั้งหมดพื้นที่สุ่มเสี่ยง', value = 4000 },
-		},
-		MassRevive = {
-			{ label = 'ชุบหมู่ทั่วไป', value = 1000 },
-			{ label = 'ชุบหมู่นอกเมือง', value = 1500 },
-			{ label = 'ชุบหมู่เมืองบน', value = 2000 },
-			{ label = 'ชุบหมู่พื้นที่เข้าถึงยาก', value = 3000 },
-			{ label = 'ชุบหมู่พื้นที่สุ่มเสี่ยง', value = 4000 },
-		},
-		Heal = {
-			single = { label = 'ฉีดยาเดี่ยว', value = 500 },
-			mass = { label = 'ฉีดยาหมู่', value = 500 },
-		},
-		ReviveSelectRadius = 3.0,
-		HealSelectRadius = 3.0
-	}
+	local billing = (Config and Config.BillingMenu) or {}
+	local healConfig = billing.Heal or {}
 
-	if not Config or not Config.BillingMenu then
-		return defaults
-	end
-
-	local billing = Config.BillingMenu
 	return {
-		Revive = billing.Revive or defaults.Revive,
-		MassRevive = billing.MassRevive or defaults.MassRevive,
+		Revive = billing.Revive or {},
+		Manual = billing.Manual or {},
 		Heal = {
-			single = (billing.Heal and billing.Heal.single) or defaults.Heal.single,
-			mass = (billing.Heal and billing.Heal.mass) or defaults.Heal.mass,
+			single = healConfig.single or { label = 'ฉีดยาเดี่ยว', value = 0 },
+			mass = healConfig.mass or { label = 'ฉีดยาหมู่', value = 0 },
 		},
-		ReviveSelectRadius = tonumber(billing.ReviveSelectRadius) or defaults.ReviveSelectRadius,
-		HealSelectRadius = tonumber(billing.HealSelectRadius) or defaults.HealSelectRadius
+		ReviveSelectRadius = tonumber(billing.ReviveSelectRadius) or 3.0,
+		HealSelectRadius = tonumber(billing.HealSelectRadius) or 3.0
 	}
+end
+
+local function getConfiguredUniforms()
+	return (Config and Config.UniformsList) or {}
 end
 
 local function runReviveAnimation(callback)
@@ -336,10 +321,12 @@ local function doMassRevive(radius, billAmount)
 
 		runReviveAnimation(function()
 			TriggerServerEvent('esx_ambulancejob:removeItem', reviveItem)
-			for _, playerId in ipairs(deadTargets) do
-				TriggerServerEvent('esx_ambulancejob:revive', GetPlayerServerId(playerId))
+			local targetServerIds = {}
+			for index, playerId in ipairs(deadTargets) do
+				targetServerIds[index] = GetPlayerServerId(playerId)
 				sendMedicBill(playerId, billAmount, "Fine: Mass Revive")
 			end
+			TriggerServerEvent('esx_ambulancejob:superRevive', targetServerIds)
 		end)
 	end)
 end
@@ -378,10 +365,12 @@ local function doMassHeal(radius, billAmount)
 
 		runHealAnimation(function()
 			TriggerServerEvent('esx_ambulancejob:removeItem', healItem)
+			local targetServerIds = {}
 			for _, playerId in ipairs(aliveTargets) do
-				TriggerServerEvent('esx_ambulancejob:heal', GetPlayerServerId(playerId), 'big')
+				targetServerIds[#targetServerIds + 1] = GetPlayerServerId(playerId)
 				sendMedicBill(playerId, billAmount, "Fine: Mass Heal")
 			end
+			TriggerServerEvent('esx_ambulancejob:healMany', targetServerIds, 'big')
 		end)
 	end)
 end
@@ -465,6 +454,7 @@ local function OpenReviveTypeMenu()
 		end
 	end)
 end
+
 
 local function OpenHealTypeMenu()
 	AmbulanceMenuState.open = true
@@ -586,7 +576,7 @@ function OpenMobileAmbulanceActionsMenu()
 		elseif data.current.value == 'sendgarage' then
 			local transferCfg = Config.PlayerTransfer or {}
 			if transferCfg.enabled == false then
-				ESX.ShowNotification('ระบบส่งตัวถูกปิดอยู่', 'error')
+				pushNotify('ระบบส่งตัวถูกปิดอยู่', 'error')
 				return
 			end
 
@@ -595,7 +585,7 @@ function OpenMobileAmbulanceActionsMenu()
 
 			local destinations = transferCfg.destinations or {}
 			if #destinations == 0 then
-				ESX.ShowNotification('ยังไม่ได้ตั้งค่าจุดส่งตัวผู้เล่น', 'error')
+				pushNotify('ยังไม่ได้ตั้งค่าจุดส่งตัวผู้เล่น', 'error')
 				return
 			end
 
@@ -970,28 +960,29 @@ end)
 
 
 function OpenCloakroomMenu()
-	local playerPed = PlayerPedId()
-	local jobData = ESX.PlayerData and ESX.PlayerData.job
-	if not jobData then
-		ESX.ShowNotification('Job data not ready')
-		return
+	local uniforms = getConfiguredUniforms()
+	local elements = {
+		{ label = '<i class="fa-sharp fa-solid fa-shirt"></i>  :  ชุดประชาชน', value = 'citizen_wear' }
+	}
+
+	for index, uniform in ipairs(uniforms) do
+		table.insert(elements, {
+			label = ('<i class="fa-sharp fa-solid fa-shirt"></i>  :  %s'):format(uniform.title or ('ชุดที่ ' .. index)),
+			uniformIndex = index
+		})
 	end
-	local grade = jobData.grade_name
+
 	ESX.UI.Menu.Open('default', GetCurrentResourceName(), 'cloakroom', {
 		title    = _U('cloakroom'),
 		align    = 'top-right',
-		elements = {
-			{ label = '<i class="fa-sharp fa-solid fa-shirt"></i>  :  ชุดประชาชน', value = 'citizen_wear' },
-			{ label = '<i class="fa-sharp fa-solid fa-shirt"></i>  :  ชุดหน่วยงาน', uniform = grade }
-		}
+		elements = elements
 	}, function(data, menu)
 		if data.current.value == 'citizen_wear' then
 			ESX.TriggerServerCallback('esx_skin:getPlayerSkin', function(skin, jobSkin)
 				TriggerEvent('skinchanger:loadSkin', skin)
 			end)
-		end
-		if data.current.uniform then
-			setUniform(data.current.uniform, playerPed)
+		elseif data.current.uniformIndex then
+			setUniform(data.current.uniformIndex)
 		end
 		safeCloseMenu(menu)
 	end, function(data, menu)
@@ -999,24 +990,26 @@ function OpenCloakroomMenu()
 	end)
 end
 
-function setUniform(uniform, playerPed)
+function setUniform(uniformIndex)
+	local uniformData = getConfiguredUniforms()[tonumber(uniformIndex) or -1]
+	if not uniformData then
+		pushNotify(_U('no_outfit'))
+		return
+	end
+
 	TriggerEvent('skinchanger:getSkin', function(skin)
 		local uniformObject
 
 		if skin.sex == 0 then
-			uniformObject = Config.Uniforms[uniform].male
+			uniformObject = uniformData.male
 		else
-			uniformObject = Config.Uniforms[uniform].female
+			uniformObject = uniformData.female
 		end
 
 		if uniformObject then
 			TriggerEvent('skinchanger:loadClothes', skin, uniformObject)
-
-			if uniform == 'bullet_wear' then
-				SetPedArmour(playerPed, 100)
-			end
 		else
-			ESX.ShowNotification(_U('no_outfit'))
+			pushNotify(_U('no_outfit'))
 		end
 	end)
 end
@@ -1041,7 +1034,8 @@ function OpenVehicleSpawnerMenu(hospital, partNum)
 				return
 			end
 
-			local authorizedVehicles = Config.AuthorizedVehicles[jobData.grade_name] or {}
+			local authorizedVehiclesByGrade = Config.AuthorizedVehicles or {}
+			local authorizedVehicles = authorizedVehiclesByGrade[jobData.grade_name] or {}
 
 			if #authorizedVehicles > 0 then
 				for k, vehicle in ipairs(authorizedVehicles) do
@@ -1086,7 +1080,8 @@ function OpenHelicopterSpawnerMenu(hospital, partNum)
 				return
 			end
 
-			local authorizedHelicopters = Config.AuthorizedHelicopters[jobData.grade_name] or {}
+			local authorizedHelicoptersByGrade = Config.AuthorizedHelicopters or {}
+			local authorizedHelicopters = authorizedHelicoptersByGrade[jobData.grade_name] or {}
 
 			if #authorizedHelicopters > 0 then
 				for k, helicopter in ipairs(authorizedHelicopters) do
@@ -1395,12 +1390,10 @@ AddEventHandler('esx_ambulancejob:heal', function(healType, quiet)
 	if healType == 'small' then
 		local health = GetEntityHealth(playerPed)
 		local newHealth = math.min(maxHealth, math.floor(health + maxHealth / 8))
-		local ped = GetPlayerPed(-1)
 		SetEntityHealth(playerPed, newHealth)
 	elseif healType == 'big' then
-		local ped = GetPlayerPed(-1)
-		SetPedMaxHealth(ped, 200)
-		SetEntityHealth(ped, GetEntityHealth(ped) + 200)
+		SetPedMaxHealth(playerPed, 200)
+		SetEntityHealth(playerPed, GetEntityHealth(playerPed) + 200)
 	end
 
 	if not quiet then
@@ -1461,16 +1454,23 @@ function OpenCreateBilling(player)
 		AmbulanceMenuState.level = 'submenu'
 		AmbulanceMenuState.previousOpener = OpenMobileAmbulanceActionsMenu
 	end
-	El = {}
-	for k, v in pairs(Config.BILL) do
-		table.insert(El, { label = v.label .. " - " .. v.value .. "$", value = v.value })
+
+	local billing = getBillingMenuConfig()
+	local elements = {}
+	for _, option in ipairs(billing.Manual or {}) do
+		table.insert(elements, { label = option.label .. " - " .. option.value .. "$", value = option.value })
+	end
+
+	if #elements == 0 then
+		pushNotify('ยังไม่ได้ตั้งค่ารายการบิลใน config-billing.lua', 'error', 3000)
+		return
 	end
 
 	ESX.UI.Menu.Open('default', GetCurrentResourceName(), 'fine',
 		{
 			title    = _U('billing'),
 			align    = 'top-right',
-			elements = El
+			elements = elements
 		}, function(data, menu)
 			if data.current.value then
 				if player < 0 then

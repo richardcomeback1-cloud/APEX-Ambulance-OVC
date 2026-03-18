@@ -37,33 +37,6 @@ Config.DeathKeybinds = {
 }
 
 
-Config.AmbulancePlayerBlip = {
-    enabled = true,
-    refreshTargetsMs = 5000,
-    refreshBlipMs = 500,
-    flashColorA = 1, -- red
-    flashColorB = 3, -- blue
-    display = {
-        sprite = 1,
-        helicopterSprite = 353, -- radar_police_heli_spin
-        scale = 0.9,
-        category = 7,
-        shortRange = false
-    },
-    colors = {
-        onFoot = 0,
-        inVehicle = 3,
-        inHelicopter = 0
-    },
-    text = {
-        prefix = 'EMS',
-        onFoot = 'เดินเท้า',
-        inVehicle = 'อยู่บนรถ',
-        inHelicopter = 'อยู่บนเฮลิคอปเตอร์',
-        silentLightSuffix = ' (Silent Light)'
-    }
-}
-
 Config.EarlyRespawnTimerNoEms     = 5 * minute --เวลาไม่มีหมอ
 Config.EarlyRespawnTimerWarzone   = 5 * second --เวลากดเกิดวอโซน
 
@@ -111,30 +84,12 @@ Config.EventTeleport = { coords = vector3(1155.32, -1523.37, 34.84), heading = 1
 
 Config.HealBase = 140 -- เลือดพื้นฐานที่ผู้เล่นจะได้รับหลังฟื้น
 Config.SuperReviveArea = 10.0 -- รัศมีชุบหมู่ (เมตร)
+Config.ReviveDistance = 4.0 -- ระยะตรวจสอบฝั่งเซิร์ฟเวอร์ก่อนชุบ/ฉีดยา
 
--- ราคาค่าบริการจากเมนู F6 ของหมอ (ใช้กับระบบบิลอัตโนมัติในเมนูใหม่)
-Config.AmbulanceMenuPrices = {
-    revive = {
-        config = 0,
-        city = 1500,
-        forest = 2000,
-        nearHospital = 1000,
-        other = 2500
-    },
-    superRevive = {
-        config = 0,
-        city = 2500,
-        forest = 3000,
-        nearHospital = 2000,
-        other = 3500
-    },
-    heal = {
-        city = 500,
-        forest = 700,
-        nearHospital = 400,
-        other = 900
-    }
-}
+-- ระบบขายรถ/ฮอของ resource นี้ยังไม่ได้เปิดใช้งานจริง จึงตั้งค่าเป็นตารางว่างไว้ให้ตรงกับโค้ดปัจจุบัน
+Config.AuthorizedVehicles = {}
+Config.AuthorizedHelicopters = {}
+
 
 Config["SuperReviveEffect"] = {
 	enabled = true,
