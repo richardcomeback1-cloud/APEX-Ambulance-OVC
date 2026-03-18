@@ -69,6 +69,7 @@ local ACTION_COOLDOWN_MS = {
     revive = 1000,
     superRevive = 2500,
     heal = 750,
+    healMany = 1500,
     requestTalk = 1500,
     requestAccept = 1000,
     transferPlayer = 1000,
@@ -371,23 +372,6 @@ local function getOnlineAmbulanceCount()
     return count
 end
 
-local function getAmbulanceTargetList()
-    local bucket = JOB_INDEX.ambulance
-    if not bucket then return {} end
-
-    local targets = {}
-    for src, _ in pairs(bucket) do
-        if getPlayerCache(src) then
-            targets[#targets + 1] = {
-                id = src,
-                name = GetPlayerName(src) or tostring(src)
-            }
-        end
-    end
-
-    return targets
-end
-
 -- ------------------------------------------------------------------
 -- Scheduler (single thread)
 -- ------------------------------------------------------------------
@@ -592,15 +576,6 @@ CoreRequestHandlers.getDynamicRespawnTimer = function(src)
         timerMs = timerMs,
         emsCount = emsCount
     }
-end
-
-CoreRequestHandlers.getAmbulanceBlipTargets = function(src)
-    local requester = getPlayerCache(src)
-    if not isAmbulance(requester) then
-        return {}
-    end
-
-    return getAmbulanceTargetList()
 end
 
 CoreRequestHandlers.checkBalance = function(src)
@@ -849,6 +824,27 @@ RegisterNetEvent('esx_ambulancejob:heal', function(target, healType)
 
     local normalizedHealType = healType == 'big' and 'big' or 'small'
     TriggerClientEvent('esx_ambulancejob:heal', target, normalizedHealType)
+end)
+
+RegisterNetEvent('esx_ambulancejob:healMany', function(targetList, healType)
+    local src = source
+    if not isValidSource(src) then return end
+    if not canRunEvent(src, 'healMany') then return end
+
+    local sender = getPlayerCache(src)
+    if not isAmbulance(sender) then return end
+    if type(targetList) ~= 'table' then return end
+
+    local maxTargets = math_min(#targetList, 25)
+    local maxDistance = Config.ReviveDistance or 4.0
+    local normalizedHealType = healType == 'big' and 'big' or 'small'
+
+    for i = 1, maxTargets do
+        local target = tonumber(targetList[i])
+        if isValidSource(target) and target ~= src and getPlayerCache(target) and isTargetNearSource(src, target, maxDistance) then
+            TriggerClientEvent('esx_ambulancejob:heal', target, normalizedHealType)
+        end
+    end
 end)
 
 RegisterNetEvent('esx_ambulancejob:requestTalk', function(target)
